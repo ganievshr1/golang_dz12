@@ -10,13 +10,10 @@ import (
 )
 
 type Service = service.Service
-
 type Transaction = domain.Transaction
 type Budget = domain.Budget
-
 type ReportItem = domain.ReportItem
 type ReportSummary = domain.ReportSummary
-
 type ValidationError = domain.ValidationError
 
 var ErrBudgetExceeded = domain.ErrBudgetExceeded
@@ -24,4 +21,8 @@ var ErrInvalidPeriod = domain.ErrInvalidPeriod
 
 func New(ctx context.Context) (Service, func() error, error) {
 	return app.New(ctx)
+}
+
+func ValidatePeriod(from, to string) error {
+	return domain.ValidatePeriod(from, to)
 }

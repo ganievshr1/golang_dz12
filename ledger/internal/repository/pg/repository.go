@@ -74,11 +74,12 @@ func (u *UnitOfWork) Within(
 }
 
 func (r *Budgets) Upsert(ctx context.Context, b domain.Budget) error {
-	_, err := r.q.ExecContext(
-		ctx,
-		"INSERT INTO budgets(category, limit_amount) VALUES($1, $2::numeric/100) ON CONFLICT(category) DO UPDATE SET limit_amount=EXCLUDED.limit_amount",
-		b.Category,
-		b.Limit,
+	_, err := r.q.ExecContext(ctx, `
+		INSERT INTO budgets(category, limit_amount)
+		VALUES($1, $2::numeric/100)
+		ON CONFLICT(category) DO UPDATE
+		SET limit_amount=EXCLUDED.limit_amount`,
+		b.Category, b.Limit,
 	)
 	return err
 }
@@ -89,9 +90,9 @@ func (r *Budgets) GetByCategory(
 ) (domain.Budget, error) {
 	b := domain.Budget{Category: category}
 
-	err := r.q.QueryRowContext(
-		ctx,
-		"SELECT (limit_amount*100)::bigint FROM budgets WHERE category=$1",
+	err := r.q.QueryRowContext(ctx, `
+		SELECT (limit_amount*100)::bigint
+		FROM budgets WHERE category=$1`,
 		category,
 	).Scan(&b.Limit)
 
@@ -103,10 +104,9 @@ func (r *Budgets) GetByCategory(
 }
 
 func (r *Budgets) List(ctx context.Context) ([]domain.Budget, error) {
-	rows, err := r.q.QueryContext(
-		ctx,
-		"SELECT category, (limit_amount*100)::bigint FROM budgets ORDER BY category",
-	)
+	rows, err := r.q.QueryContext(ctx, `
+		SELECT category, (limit_amount*100)::bigint
+		FROM budgets ORDER BY category`)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +116,9 @@ func (r *Budgets) List(ctx context.Context) ([]domain.Budget, error) {
 
 	for rows.Next() {
 		var b domain.Budget
-
 		if err := rows.Scan(&b.Category, &b.Limit); err != nil {
 			return nil, err
 		}
-
 		result = append(result, b)
 	}
 
@@ -131,23 +129,21 @@ func (r *Expenses) Add(
 	ctx context.Context,
 	item domain.Transaction,
 ) (domain.Transaction, error) {
-	err := r.q.QueryRowContext(
-		ctx,
-		"INSERT INTO expenses(amount, category, description, date) VALUES($1::numeric/100, $2, $3, $4::date) RETURNING id",
-		item.Amount,
-		item.Category,
-		item.Description,
-		item.Date,
+	err := r.q.QueryRowContext(ctx, `
+		INSERT INTO expenses(amount, category, description, date)
+		VALUES($1::numeric/100, $2, $3, $4::date)
+		RETURNING id`,
+		item.Amount, item.Category, item.Description, item.Date,
 	).Scan(&item.ID)
 
 	return item, err
 }
 
 func (r *Expenses) List(ctx context.Context) ([]domain.Transaction, error) {
-	rows, err := r.q.QueryContext(
-		ctx,
-		"SELECT id, (amount*100)::bigint, category, COALESCE(description, ''), to_char(date, 'YYYY-MM-DD') FROM expenses ORDER BY date DESC, id DESC",
-	)
+	rows, err := r.q.QueryContext(ctx, `
+		SELECT id, (amount*100)::bigint, category,
+		       COALESCE(description, ''), to_char(date, 'YYYY-MM-DD')
+		FROM expenses ORDER BY date DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -157,17 +153,12 @@ func (r *Expenses) List(ctx context.Context) ([]domain.Transaction, error) {
 
 	for rows.Next() {
 		var item domain.Transaction
-
 		if err := rows.Scan(
-			&item.ID,
-			&item.Amount,
-			&item.Category,
-			&item.Description,
-			&item.Date,
+			&item.ID, &item.Amount, &item.Category,
+			&item.Description, &item.Date,
 		); err != nil {
 			return nil, err
 		}
-
 		result = append(result, item)
 	}
 
@@ -180,41 +171,55 @@ func (r *Expenses) SumByCategory(
 ) (int64, error) {
 	var sum int64
 
-	err := r.q.QueryRowContext(
-		ctx,
-		"SELECT (COALESCE(SUM(amount), 0)*100)::bigint FROM expenses WHERE category=$1",
+	err := r.q.QueryRowContext(ctx, `
+		SELECT (COALESCE(SUM(amount), 0)*100)::bigint
+		FROM expenses WHERE category=$1`,
 		category,
 	).Scan(&sum)
 
 	return sum, err
 }
 
-func (r *Expenses) Summary(
+func (r *Expenses) Categories(
 	ctx context.Context,
 	from, to string,
-) ([]domain.ReportItem, error) {
-	rows, err := r.q.QueryContext(
-		ctx,
-		"SELECT category, (SUM(amount)*100)::bigint FROM expenses WHERE date BETWEEN $1::date AND $2::date GROUP BY category ORDER BY category",
-		from,
-		to,
+) ([]string, error) {
+	rows, err := r.q.QueryContext(ctx, `
+		SELECT DISTINCT category FROM expenses
+		WHERE date BETWEEN $1::date AND $2::date
+		ORDER BY category`,
+		from, to,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	result := make([]domain.ReportItem, 0)
+	var names []string
 
 	for rows.Next() {
-		var item domain.ReportItem
-
-		if err := rows.Scan(&item.Category, &item.Amount); err != nil {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
-
-		result = append(result, item)
+		names = append(names, name)
 	}
 
-	return result, rows.Err()
+	return names, rows.Err()
+}
+
+func (r *Expenses) SumInPeriod(
+	ctx context.Context,
+	category, from, to string,
+) (int64, error) {
+	var sum int64
+
+	err := r.q.QueryRowContext(ctx, `
+		SELECT (COALESCE(SUM(amount), 0)*100)::bigint
+		FROM expenses WHERE category=$1
+		AND date BETWEEN $2::date AND $3::date`,
+		category, from, to,
+	).Scan(&sum)
+
+	return sum, err
 }

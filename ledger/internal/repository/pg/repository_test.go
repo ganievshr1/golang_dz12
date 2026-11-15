@@ -24,10 +24,7 @@ func TestRepositoriesAndTransaction(t *testing.T) {
 		WithArgs("еда", 1000).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
-	if err := b.Upsert(ctx, domain.Budget{
-		Category: "еда",
-		Limit:    1000,
-	}); err != nil {
+	if err := b.Upsert(ctx, domain.Budget{Category: "еда", Limit: 1000}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -50,8 +47,7 @@ func TestRepositoriesAndTransaction(t *testing.T) {
 
 	m.ExpectQuery("SELECT category, .* FROM budgets ORDER").
 		WillReturnRows(
-			sqlmock.NewRows([]string{"category", "limit"}).
-				AddRow("еда", 1000),
+			sqlmock.NewRows([]string{"category", "limit"}).AddRow("еда", 1000),
 		)
 
 	if items, err := b.List(ctx); err != nil || len(items) != 1 {
@@ -67,7 +63,6 @@ func TestRepositoriesAndTransaction(t *testing.T) {
 	}
 
 	m.ExpectBegin()
-
 	m.ExpectExec("SELECT pg_advisory_xact_lock").
 		WithArgs("еда").
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -75,20 +70,13 @@ func TestRepositoriesAndTransaction(t *testing.T) {
 	m.ExpectQuery("INSERT INTO expenses").
 		WithArgs(450, "еда", "ланч", "2026-10-30").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
-
 	m.ExpectCommit()
 
-	err = u.Within(
-		ctx,
-		[]string{"еда", "еда"},
+	err = u.Within(ctx, []string{"еда", "еда"},
 		func(_ domain.BudgetRepository, expenses domain.ExpenseRepository) error {
 			saved, err := expenses.Add(ctx, domain.Transaction{
-				Amount:      450,
-				Category:    "еда",
-				Description: "ланч",
-				Date:        "2026-10-30",
+				Amount: 450, Category: "еда", Description: "ланч", Date: "2026-10-30",
 			})
-
 			if err == nil && saved.ID != 42 {
 				t.Fatal(saved)
 			}
@@ -101,46 +89,43 @@ func TestRepositoriesAndTransaction(t *testing.T) {
 
 	m.ExpectQuery("SELECT id, .* FROM expenses ORDER").
 		WillReturnRows(
-			sqlmock.NewRows([]string{
-				"id", "amount", "category", "description", "date",
-			}).AddRow(42, 450, "еда", "ланч", "2026-10-30"),
+			sqlmock.NewRows([]string{"id", "amount", "category", "description", "date"}).
+				AddRow(42, 450, "еда", "ланч", "2026-10-30"),
 		)
 
-	if items, err := e.List(ctx); err != nil ||
-		len(items) != 1 ||
-		items[0].ID != 42 {
+	if items, err := e.List(ctx); err != nil || len(items) != 1 || items[0].ID != 42 {
 		t.Fatal(items, err)
 	}
 
-	m.ExpectQuery("SELECT category, .* FROM expenses WHERE date").
+	m.ExpectQuery("SELECT DISTINCT category FROM expenses WHERE date").
 		WithArgs("2026-10-01", "2026-10-31").
-		WillReturnRows(
-			sqlmock.NewRows([]string{"category", "amount"}).
-				AddRow("еда", 450),
-		)
+		WillReturnRows(sqlmock.NewRows([]string{"category"}).AddRow("еда"))
 
-	if items, err := e.Summary(ctx, "2026-10-01", "2026-10-31"); err != nil ||
-		len(items) != 1 ||
-		items[0].Amount != 450 {
-		t.Fatal(items, err)
+	m.ExpectQuery("SELECT .*SUM.* FROM expenses WHERE category").
+		WithArgs("еда", "2026-10-01", "2026-10-31").
+		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(450))
+
+	names, err := e.Categories(ctx, "2026-10-01", "2026-10-31")
+	if err != nil || len(names) != 1 || names[0] != "еда" {
+		t.Fatal(names, err)
+	}
+
+	sum, err := e.SumInPeriod(ctx, names[0], "2026-10-01", "2026-10-31")
+	if err != nil || sum != 450 {
+		t.Fatal(sum, err)
 	}
 
 	m.ExpectBegin()
-
 	m.ExpectExec("SELECT pg_advisory_xact_lock").
 		WithArgs("еда").
 		WillReturnResult(sqlmock.NewResult(0, 1))
-
 	m.ExpectRollback()
 
-	err = u.Within(
-		ctx,
-		[]string{"еда"},
+	err = u.Within(ctx, []string{"еда"},
 		func(domain.BudgetRepository, domain.ExpenseRepository) error {
 			return domain.ErrBudgetExceeded
 		},
 	)
-
 	if !errors.Is(err, domain.ErrBudgetExceeded) {
 		t.Fatal(err)
 	}
@@ -162,30 +147,22 @@ func TestRepositoryReadErrors(t *testing.T) {
 	cause := errors.New("database down")
 
 	m.ExpectQuery("SELECT").WillReturnError(cause)
-
 	if _, err := b.List(ctx); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
 
-	m.ExpectQuery("SELECT").
-		WillReturnRows(
-			sqlmock.NewRows([]string{
-				"id", "amount", "category", "description", "date",
-			}).
-				AddRow(1, 100, "еда", "", "2026-10-30").
-				RowError(0, cause),
-		)
-
+	m.ExpectQuery("SELECT").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "amount", "category", "description", "date"}).
+			AddRow(1, 100, "еда", "", "2026-10-30").
+			RowError(0, cause),
+	)
 	if _, err := e.List(ctx); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
 
-	m.ExpectQuery("SELECT").
-		WillReturnRows(
-			sqlmock.NewRows([]string{"category", "limit"}).
-				AddRow("еда", "broken"),
-		)
-
+	m.ExpectQuery("SELECT").WillReturnRows(
+		sqlmock.NewRows([]string{"category", "limit"}).AddRow("еда", "broken"),
+	)
 	if _, err := b.List(ctx); err == nil {
 		t.Fatal("scan error ignored")
 	}

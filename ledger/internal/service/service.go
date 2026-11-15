@@ -19,20 +19,9 @@ const reportTTL = 30 * time.Second
 type Service interface {
 	SetBudget(context.Context, domain.Budget) error
 	ListBudgets(context.Context) ([]domain.Budget, error)
-
-	AddTransaction(
-		context.Context,
-		domain.Transaction,
-	) (domain.Transaction, error)
-
+	AddTransaction(context.Context, domain.Transaction) (domain.Transaction, error)
 	ListTransactions(context.Context) ([]domain.Transaction, error)
-
-	GetReportSummary(
-		context.Context,
-		string,
-		string,
-	) (domain.ReportSummary, error)
-
+	GetReportSummary(context.Context, string, string) (domain.ReportSummary, error)
 	LoadBudgets(context.Context, io.Reader) error
 }
 
@@ -50,10 +39,7 @@ func New(
 	c domain.ReportCache,
 ) Service {
 	return &ledgerService{
-		budgets:  b,
-		expenses: e,
-		work:     u,
-		cache:    c,
+		budgets: b, expenses: e, work: u, cache: c,
 	}
 }
 
@@ -85,8 +71,6 @@ func (s *ledgerService) AddTransaction(
 				if err != nil {
 					return err
 				}
-
-				// Вычитание безопасно: оба поля ограничены в Validate.
 				if spent > int64(budget.Limit)-int64(item.Amount) {
 					return domain.ErrBudgetExceeded
 				}
@@ -96,7 +80,6 @@ func (s *ledgerService) AddTransaction(
 			return err
 		},
 	)
-
 	if err != nil {
 		return domain.Transaction{}, err
 	}
@@ -104,10 +87,7 @@ func (s *ledgerService) AddTransaction(
 	return saved, nil
 }
 
-func (s *ledgerService) SetBudget(
-	ctx context.Context,
-	b domain.Budget,
-) error {
+func (s *ledgerService) SetBudget(ctx context.Context, b domain.Budget) error {
 	return s.setBudgets(ctx, []domain.Budget{b})
 }
 
@@ -121,7 +101,6 @@ func (s *ledgerService) setBudgets(
 		if err := b.Validate(); err != nil {
 			return &domain.ValidationError{Err: err}
 		}
-
 		names = append(names, b.Category)
 	}
 
@@ -141,15 +120,12 @@ func (s *ledgerService) setBudgets(
 					return err
 				}
 			}
-
 			return nil
 		},
 	)
 }
 
-func (s *ledgerService) ListBudgets(
-	ctx context.Context,
-) ([]domain.Budget, error) {
+func (s *ledgerService) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
 
@@ -165,10 +141,7 @@ func (s *ledgerService) ListTransactions(
 	return s.expenses.List(ctx)
 }
 
-func (s *ledgerService) LoadBudgets(
-	ctx context.Context,
-	r io.Reader,
-) error {
+func (s *ledgerService) LoadBudgets(ctx context.Context, r io.Reader) error {
 	if r == nil {
 		return errors.New("загрузка бюджетов: источник чтения не задан")
 	}
@@ -177,19 +150,14 @@ func (s *ledgerService) LoadBudgets(
 	decoder.DisallowUnknownFields()
 
 	var items []domain.Budget
-
 	if err := decoder.Decode(&items); err != nil {
 		return fmt.Errorf("загрузка бюджетов: чтение JSON: %w", err)
 	}
-
 	if items == nil {
-		return errors.New(
-			"загрузка бюджетов: ожидается JSON-массив, а не null",
-		)
+		return errors.New("загрузка бюджетов: ожидается JSON-массив, а не null")
 	}
 
 	var extra any
-
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return errors.New("загрузка бюджетов: лишние данные после массива")
 	}
@@ -201,18 +169,8 @@ func (s *ledgerService) GetReportSummary(
 	ctx context.Context,
 	from, to string,
 ) (domain.ReportSummary, error) {
-	start, e1 := time.Parse("2006-01-02", from)
-	end, e2 := time.Parse("2006-01-02", to)
-
-	if e1 != nil ||
-		e2 != nil ||
-		start.Year() < 1 ||
-		end.Year() < 1 ||
-		start.After(end) {
-		return domain.ReportSummary{}, fmt.Errorf(
-			"%w: нужны from <= to в формате YYYY-MM-DD",
-			domain.ErrInvalidPeriod,
-		)
+	if err := domain.ValidatePeriod(from, to); err != nil {
+		return domain.ReportSummary{}, err
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
@@ -225,11 +183,13 @@ func (s *ledgerService) GetReportSummary(
 	if s.cache != nil {
 		result, hit, err := s.cache.Get(ctx, from, to)
 
+		if cause := ctx.Err(); cause != nil {
+			return domain.ReportSummary{}, cause
+		}
 		if err == nil && hit {
 			log.Printf("report cache hit: %s:%s", from, to)
 			return result, nil
 		}
-
 		if err != nil {
 			log.Printf("report cache read: %v", err)
 		}
@@ -237,13 +197,12 @@ func (s *ledgerService) GetReportSummary(
 
 	log.Printf("report cache miss: %s:%s", from, to)
 
-	items, err := s.expenses.Summary(ctx, from, to)
+	items, err := calculate(ctx, s.expenses, from, to)
+	if cause := ctx.Err(); cause != nil {
+		return domain.ReportSummary{}, cause
+	}
 	if err != nil {
 		return domain.ReportSummary{}, err
-	}
-
-	if items == nil {
-		items = []domain.ReportItem{}
 	}
 
 	result := domain.ReportSummary{
@@ -253,15 +212,16 @@ func (s *ledgerService) GetReportSummary(
 	}
 
 	for _, item := range items {
-		if (item.Amount > 0 &&
-			result.Total > math.MaxInt64-item.Amount) ||
-			(item.Amount < 0 &&
-				result.Total < math.MinInt64-item.Amount) {
+		if err := ctx.Err(); err != nil {
+			return domain.ReportSummary{}, err
+		}
+
+		if (item.Amount > 0 && result.Total > math.MaxInt64-item.Amount) ||
+			(item.Amount < 0 && result.Total < math.MinInt64-item.Amount) {
 			return domain.ReportSummary{}, errors.New(
 				"сумма отчёта выходит за диапазон int64",
 			)
 		}
-
 		result.Total += item.Amount
 	}
 
@@ -269,6 +229,10 @@ func (s *ledgerService) GetReportSummary(
 		if err := s.cache.Set(ctx, result, reportTTL); err != nil {
 			log.Printf("report cache write: %v", err)
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return domain.ReportSummary{}, err
 	}
 
 	return result, nil

@@ -14,12 +14,15 @@ type BudgetRepository interface {
 type ExpenseRepository interface {
 	Add(context.Context, Transaction) (Transaction, error)
 	List(context.Context) ([]Transaction, error)
-	SumByCategory(context.Context, string) (int64, error)
-	Summary(context.Context, string, string) ([]ReportItem, error)
+
+	// Сумма за всё время для проверки бюджета.
+	SumByCategory(ctx context.Context, category string) (int64, error)
+
+	// Категории и суммы за период для отчёта.
+	Categories(ctx context.Context, from, to string) ([]string, error)
+	SumInPeriod(ctx context.Context, category, from, to string) (int64, error)
 }
 
-// Выполняет изменения атомарно и последовательно для указанных категорий.
-// Переданные в callback репозитории действуют только внутри этой операции.
 type UnitOfWork interface {
 	Within(
 		context.Context,

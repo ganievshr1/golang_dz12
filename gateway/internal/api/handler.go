@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,10 +25,8 @@ func NewHandler(s ledger.Service, logger *log.Logger) http.Handler {
 		logger = log.Default()
 	}
 
-	return Logging(logger)(&handler{
-		service: s,
-		logger:  logger,
-	})
+	h := &handler{service: s, logger: logger}
+	return Logging(logger)(Timeout(configuredTimeout(logger))(h))
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -58,11 +57,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		result, err := h.service.GetReportSummary(
-			r.Context(),
-			r.URL.Query().Get("from"),
-			r.URL.Query().Get("to"),
-		)
+		q := r.URL.Query()
+		from, to := q.Get("from"), q.Get("to")
+
+		if err := ledger.ValidatePeriod(from, to); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		result, err := h.service.GetReportSummary(r.Context(), from, to)
 		if err != nil {
 			h.serviceError(w, err)
 			return
@@ -75,45 +78,29 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, "GET")
 			return
 		}
-
-		writeJSON(
-			w,
-			http.StatusOK,
-			map[string]string{"message": "pong"},
-		)
+		writeJSON(w, http.StatusOK, map[string]string{"message": "pong"})
 
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 	}
 }
 
-func (h *handler) createTransaction(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
+func (h *handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 	var request CreateTransactionRequest
-
 	if err := readJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	saved, err := h.service.AddTransaction(
-		r.Context(),
-		request.ToDomain(),
-	)
+	saved, err := h.service.AddTransaction(r.Context(), request.ToDomain())
 	if err != nil {
 		h.serviceError(w, err)
 		return
 	}
-
 	writeJSON(w, http.StatusCreated, transactionResponse(saved))
 }
 
-func (h *handler) listTransactions(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
+func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
 	items, err := h.service.ListTransactions(r.Context())
 	if err != nil {
 		h.serviceError(w, err)
@@ -121,39 +108,28 @@ func (h *handler) listTransactions(
 	}
 
 	response := make([]TransactionResponse, 0, len(items))
-
 	for _, tx := range items {
 		response = append(response, transactionResponse(tx))
 	}
-
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (h *handler) createBudget(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
+func (h *handler) createBudget(w http.ResponseWriter, r *http.Request) {
 	var request CreateBudgetRequest
-
 	if err := readJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	b := request.ToDomain()
-
 	if err := h.service.SetBudget(r.Context(), b); err != nil {
 		h.serviceError(w, err)
 		return
 	}
-
 	writeJSON(w, http.StatusCreated, budgetResponse(b))
 }
 
-func (h *handler) listBudgets(
-	w http.ResponseWriter,
-	r *http.Request,
-) {
+func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
 	items, err := h.service.ListBudgets(r.Context())
 	if err != nil {
 		h.serviceError(w, err)
@@ -161,19 +137,13 @@ func (h *handler) listBudgets(
 	}
 
 	response := make([]BudgetResponse, 0, len(items))
-
 	for _, b := range items {
 		response = append(response, budgetResponse(b))
 	}
-
 	writeJSON(w, http.StatusOK, response)
 }
 
-func readJSON(
-	w http.ResponseWriter,
-	r *http.Request,
-	destination any,
-) error {
+func readJSON(w http.ResponseWriter, r *http.Request, destination any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	defer r.Body.Close()
 
@@ -185,11 +155,8 @@ func readJSON(
 	}
 
 	var extra any
-
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New(
-			"тело должно содержать ровно один JSON-объект",
-		)
+		return errors.New("тело должно содержать ровно один JSON-объект")
 	}
 
 	return nil
@@ -199,22 +166,17 @@ func (h *handler) serviceError(w http.ResponseWriter, err error) {
 	var invalid *ledger.ValidationError
 
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, timeoutMessage)
 	case errors.As(err, &invalid):
 		writeError(w, http.StatusBadRequest, invalid.Error())
-
 	case errors.Is(err, ledger.ErrInvalidPeriod):
 		writeError(w, http.StatusBadRequest, err.Error())
-
 	case errors.Is(err, ledger.ErrBudgetExceeded):
 		writeError(w, http.StatusConflict, "budget exceeded")
-
 	default:
 		h.logger.Printf("internal error: %v", err)
-		writeError(
-			w,
-			http.StatusInternalServerError,
-			"internal server error",
-		)
+		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
 }
 
