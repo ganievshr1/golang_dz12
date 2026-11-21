@@ -1,7 +1,13 @@
-param([switch]$Integration)
+param([switch]$Integration, [switch]$Race)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$testFlags = @('-count=1', '-cover')
+$buildFlags = @()
+if ($Race) {
+    $testFlags += '-race'
+    $buildFlags += '-race'
+}
 
 Push-Location $projectRoot
 
@@ -10,7 +16,7 @@ try {
         Push-Location $module
 
         try {
-            go test -count=1 -cover ./...
+            go test @testFlags ./...
             if ($LASTEXITCODE -ne 0) {
                 throw "Tests failed: $module"
             }
@@ -20,7 +26,7 @@ try {
                 throw "go vet failed: $module"
             }
 
-            go build ./...
+            go build @buildFlags ./...
             if ($LASTEXITCODE -ne 0) {
                 throw "Build failed: $module"
             }
@@ -38,7 +44,7 @@ try {
         Push-Location ledger
 
         try {
-            go test -tags=integration -run TestPostgresRedisIntegration -count=1 -v ./...
+            go test @testFlags -tags=integration -run 'Test(PostgresRedisIntegration|BulkPostgresIntegration)$' -v ./...
 
             if ($LASTEXITCODE -ne 0) {
                 throw 'PostgreSQL + Redis integration test failed'

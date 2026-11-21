@@ -15,6 +15,11 @@ type Budget = domain.Budget
 type ReportItem = domain.ReportItem
 type ReportSummary = domain.ReportSummary
 type ValidationError = domain.ValidationError
+type ImportError = domain.ImportError
+type ImportSummary = domain.ImportSummary
+
+const DefaultImportWorkers = service.DefaultImportWorkers
+const MaxImportWorkers = service.MaxImportWorkers
 
 var ErrBudgetExceeded = domain.ErrBudgetExceeded
 var ErrInvalidPeriod = domain.ErrInvalidPeriod

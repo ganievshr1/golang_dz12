@@ -31,6 +31,13 @@ func NewHandler(s ledger.Service, logger *log.Logger) http.Handler {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case "/api/transactions/bulk":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		h.importTransactions(w, r)
+
 	case "/api/transactions":
 		switch r.Method {
 		case http.MethodPost:
@@ -156,7 +163,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, destination any) error {
 
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("тело должно содержать ровно один JSON-объект")
+		return errors.New("тело должно содержать ровно одно JSON-значение")
 	}
 
 	return nil
