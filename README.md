@@ -193,3 +193,52 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check.ps1 -Integra
 go -C ledger test -count=1 -v -run TestReportWorkerLifetime ./internal/service
 go -C gateway test -count=1 -v -run TestTimeout ./internal/api
 ```
+## Пакетный импорт транзакций
+
+`POST /api/transactions/bulk` принимает JSON-массив транзакций. Каждый объект имеет тот же формат, что и в одиночном `POST /api/transactions`:
+
+| Поле | Формат |
+| --- | --- |
+| `amount` | Положительное целое число, сумма в копейках |
+| `category` | Непустая строка, категория расхода |
+| `description` | Строка, необязательное описание |
+| `date` | Дата в формате `YYYY-MM-DD` |
+
+Параметр `workers` задаёт число воркеров: от 1 до 32, по умолчанию 4. Например, `?workers=2` обрабатывает пакет с двумя воркерами. Порядок сохранения записей не гарантируется.
+
+### Пример 1. Импорт двух транзакций
+
+PowerShell при работающем Gateway:
+
+```powershell
+$category = 'bulk-demo-' + [guid]::NewGuid().ToString('N')
+$items = @(
+    @{ amount = 450; category = $category; description = 'Lunch'; date = '2026-11-21' }
+    @{ amount = 0; category = $category; description = 'Invalid'; date = '2026-11-21' }
+)
+ConvertTo-Json -InputObject $items -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' 'http://127.0.0.1:8080/api/transactions/bulk?workers=2'
+```
+
+Ожидаемый ответ — `200 OK`. Первая транзакция сохранена, вторая отклонена:
+
+```json
+{
+  "accepted": 1,
+  "rejected": 1,
+  "errors": [
+    {"index": 1, "error": "сумма транзакции должна быть положительной"}
+  ]
+}
+```
+
+`accepted` — число сохранённых записей, `rejected` — число отказов. `index` — позиция в исходном массиве, начиная с нуля. Если запись превышает бюджет, в её поле `error` возвращается `budget exceeded`. Даже если часть записей отклонена, завершённый импорт возвращает `200`.
+
+### Пример 2. Неверное число воркеров
+
+```powershell
+'[]' | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' 'http://127.0.0.1:8080/api/transactions/bulk?workers=0'
+```
+
+Ожидаемый ответ — `400 Bad Request` и `{"error":"workers должен быть от 1 до 32"}`.
+
+При корректном `workers` пустой массив возвращает `200` и `{"accepted":0,"rejected":0,"errors":[]}`. При таймауте API возвращает `504` и `{"error":"request timeout"}`. Уже сохранённые транзакции остаются в БД.
