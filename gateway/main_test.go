@@ -2,20 +2,20 @@ package main
 
 import (
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
 func TestGatewayRouting(t *testing.T) {
 	tests := []struct {
-		method string
-		path   string
-		body   string
-		status int
+		method      string
+		path        string
+		body        string
+		status      int
+		contentType string
 	}{
-		{"GET", "/ping", `{"message":"pong"}`, 200},
-		{"GET", "/missing", `{"error":"not found"}`, 404},
-		{"POST", "/ping", `{"error":"method not allowed"}`, 405},
+		{"GET", "/ping", "pong", 200, "text/plain; charset=utf-8"},
+		{"GET", "/missing", `{"error":"not found"}` + "\n", 404, "application/json; charset=utf-8"},
+		{"POST", "/ping", `{"error":"method not allowed"}` + "\n", 405, "application/json; charset=utf-8"},
 	}
 
 	for _, tc := range tests {
@@ -27,14 +27,13 @@ func TestGatewayRouting(t *testing.T) {
 			httptest.NewRequest(tc.method, tc.path, nil),
 		)
 
-		if w.Code != tc.status ||
-			strings.TrimSpace(w.Body.String()) != tc.body {
-			t.Fatalf("%d %s", w.Code, w.Body)
+		if w.Code != tc.status || w.Body.String() != tc.body {
+			t.Fatalf("%s %s: got (%d, %q), want (%d, %q)",
+				tc.method, tc.path, w.Code, w.Body.String(), tc.status, tc.body)
 		}
 
-		if w.Header().Get("Content-Type") !=
-			"application/json; charset=utf-8" {
-			t.Fatal("wrong Content-Type")
+		if got := w.Header().Get("Content-Type"); got != tc.contentType {
+			t.Fatalf("%s %s: Content-Type = %q, want %q", tc.method, tc.path, got, tc.contentType)
 		}
 	}
 }

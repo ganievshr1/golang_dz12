@@ -1,244 +1,148 @@
 # Finance Services
 
-Приложение для учёта расходов и бюджетов. Gateway предоставляет HTTP API
-на порту 8080. Ledger хранит данные в PostgreSQL и кэширует отчёты
-в Redis на 30 секунд. Суммы в HTTP API — целые копейки, в PostgreSQL —
-рубли в NUMERIC(14,2). Для запуска нужен 64-битный Go 1.23 или новее.
+Gateway принимает HTTP-запросы на порту 8080. Встроенный в него Ledger хранит бюджеты и расходы в PostgreSQL и кэширует отчёты в Redis на 30 секунд. В API суммы указываются в целых копейках, в PostgreSQL они хранятся в рублях с двумя знаками после запятой.
 
-## Структура
+## ДЗ 11. Запуск в PowerShell
 
-| Каталог | Назначение |
-| --- | --- |
-| ledger/internal/domain | Сущности, валидация и интерфейсы |
-| ledger/internal/repository/pg | SQL-запросы с контекстом |
-| ledger/internal/service | Бюджетные правила, отчёты и конкурентный расчёт |
-| ledger/internal/cache | Кэш Redis |
-| ledger/internal/app | Создание подключений и сборка сервиса |
-| gateway/internal/api | HTTP, DTO, логирование и таймаут |
+Выполняйте команды из корня проекта. Нужны Docker Desktop в режиме Linux-контейнеров, Docker Buildx, Compose 2.17 или новее, 64-битный Go 1.23 или новее. Goose устанавливается на втором шаге.
 
-Gateway создаёт Ledger через ledger.New(ctx), передаёт сервис в обработчики
-и закрывает ресурсы через defer closeFn(). Для работы HTTP отдельный
-процесс Ledger не нужен.
+Если у вас запущен Compose из предыдущего ДЗ, сначала остановите его командой `docker compose down --remove-orphans` из той же папки проекта. Именованный том PostgreSQL сохраняется. В проекте должен остаться один файл Compose — `docker-compose.yml`.
 
-## Запуск из PowerShell
-
-Команды выполняются из корня проекта при работающем Docker Desktop.
+### 1. Проверить конфигурацию и запустить базу
 
 ```powershell
-docker compose up -d --wait
+docker compose config --quiet
+docker compose up -d --wait db
+docker compose ps
+```
 
+Переходите к миграциям, когда у сервиса `db` появится статус `healthy`. Из Windows база доступна по адресу `127.0.0.1:15432`, из контейнеров — по адресу `db:5432`. Имя базы в обоих случаях — `cashapp`.
+
+### 2. Применить миграции Goose
+
+```powershell
 $env:DATABASE_URL = 'postgres://postgres:postgres@127.0.0.1:15432/cashapp?sslmode=disable'
-$env:REDIS_ADDR = '127.0.0.1:6379'
-$env:REDIS_DB = '0'
-$env:REDIS_PASSWORD = ''
-
 $goose = Join-Path (go env GOPATH) 'bin\goose.exe'
+if (!(Test-Path $goose)) { go install github.com/pressly/goose/v3/cmd/goose@v3.24.1 }
 & $goose -dir ./ledger/migrations postgres $env:DATABASE_URL up
-
-go -C gateway run .
+& $goose -dir ./ledger/migrations postgres $env:DATABASE_URL status
 ```
 
-Если Goose ещё не установлен:
-`go install github.com/pressly/goose/v3/cmd/goose@v3.24.1`.
+Обе миграции должны иметь статус Applied. Для отката последней миграции используйте `down` вместо `up`. Откат удаляет соответствующую таблицу вместе с записями.
 
-Для отката одной миграции замените `up` на `down`. Откат удаляет
-соответствующие таблицы и их данные. Для обычного запуска он не нужен.
+### 3. Собрать образы и запустить Gateway
 
-## Эндпоинты
+```powershell
+docker build -t finance-ledger:hw11 ./ledger
+docker compose up -d --build --wait gateway
+docker compose ps
+```
 
-| Метод и путь | Результат |
+У `db`, `redis` и `gateway` должен появиться статус `healthy`. Ledger собирается отдельно. В Compose Gateway вызывает его как Go-библиотеку. Дополнительный контекст сборки `ledger_src` передаёт исходники для зависимости `replace ... => ../ledger`.
+
+### 4. Проверить HTTP с компьютера и из контейнера
+
+```powershell
+$base = 'http://localhost:8080'
+curl.exe -i "$base/ping"
+docker compose exec -T gateway wget -qO- http://127.0.0.1:8080/ping
+```
+
+Оба запроса должны вернуть `pong`. Для проверки записи используйте новую категорию при каждом запуске.
+
+```powershell
+$cat = 'hw11-' + [guid]::NewGuid().ToString('N')
+$day = '2026-11-26'
+$budget = @{category=$cat; limit=50000} | ConvertTo-Json -Compress
+$tx = @{category=$cat; amount=12500; description='Lunch'; date=$day}
+
+$budget | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/budgets"
+curl.exe -i "$base/api/budgets"
+
+$tx | ConvertTo-Json -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions"
+$tx.amount = 50001
+$tx | ConvertTo-Json -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions"
+
+$batch = @(
+    @{category=$cat; amount=1000; date=$day}
+    @{category=$cat; amount=2500; date=$day}
+)
+ConvertTo-Json -InputObject $batch -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions/bulk?workers=2"
+curl.exe -i "$base/api/transactions"
+curl.exe -i "$base/api/reports/summary?from=$day&to=$day"
+curl.exe -i "$base/api/reports/summary?from=$day&to=$day"
+docker compose logs --tail=40 gateway
+```
+
+| Запрос | Ожидаемый результат |
 | --- | --- |
-| GET /ping | 200, проверка доступности |
-| POST /api/budgets | 201, создание или обновление бюджета |
-| GET /api/budgets | 200, список бюджетов |
-| POST /api/transactions | 201 с ID; 409 при превышении бюджета |
-| GET /api/transactions | 200, список расходов |
-| GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD | 200, сводка по категориям |
+| POST бюджета и первой транзакции | 201. У транзакции есть ID |
+| POST транзакции на 50001 | 409, `budget exceeded` |
+| POST пакета | 200, `{"accepted":2,"rejected":0,"errors":[]}` |
+| GET бюджетов и транзакций | 200. У новой категории лимит 50000 и три расхода |
+| GET отчёта | 200. Сумма по новой категории 16000 копеек после расчёта. Уже закэшированный отчёт за тот же период может сохраняться до истечения TTL |
 
-Ответы: `application/json; charset=utf-8`.
-Ошибки: `{"error":"..."}`.
-
-## Отчёт по категориям
-
-Обе границы периода обязательны и включены в расчёт.
-Пропущенная дата, невозможная дата или from > to дают 400.
-
-Пример для пустой учебной базы. Откройте второе окно PowerShell:
+Проверить строки в PostgreSQL и повторить чтение после перезапуска Gateway:
 
 ```powershell
-$base = 'http://127.0.0.1:8080'
-$OutputEncoding = [Text.UTF8Encoding]::new($false)
-
-@{category='еда';amount=123456;description='магазин';date='2026-11-14'} |
-    ConvertTo-Json -Compress |
-    curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions"
-
-@{category='транспорт';amount=78900;description='проезд';date='2026-11-14'} |
-    ConvertTo-Json -Compress |
-    curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions"
-
-curl.exe -i "$base/api/reports/summary?from=2026-11-14&to=2026-11-14"
+docker compose exec -T db psql -U postgres -d cashapp -c "SELECT amount, category FROM expenses WHERE category = '$cat' ORDER BY id;"
+docker compose restart gateway
+docker compose up -d --wait gateway
+curl.exe -i "$base/api/transactions"
 ```
 
-Ожидаемый ответ, если за день есть только эти две записи:
+### 5. Проверить отдельный docker build / docker run
 
-```json
-{
-  "from": "2026-11-14",
-  "to": "2026-11-14",
-  "total": 202356,
-  "items": [
-    {"category": "еда", "amount": 123456},
-    {"category": "транспорт", "amount": 78900}
-  ]
-}
-```
-
-При промахе кэша Ledger запрашивает уникальные категории за период.
-Для каждой категории отдельная горутина выполняет SUM. Результаты
-записываются в разные элементы среза и читаются после WaitGroup.Wait().
-При ошибке одного работника остальные получают отмену.
-
-Во время расчёта каждые 400 мс в журнал пишется `report: calculating`.
-После завершения или отмены тикер останавливается. При попадании в Redis
-отчёт возвращается без SQL и без heartbeat. Пустой период: total=0, items=[].
-
-## Таймауты запросов
-
-По умолчанию Gateway устанавливает таймаут 2 секунды для всех маршрутов.
-Чтобы изменить его, задайте REQUEST_TIMEOUT перед запуском Gateway,
-например `50ms`, `1s` или `2s`. Неположительное или некорректное
-значение заменяется стандартными 2s. Внутренний предел Ledger — 5s.
-
-При истечении срока или отмене контекста API возвращает:
-
-```http
-HTTP/1.1 504 Gateway Timeout
-Content-Type: application/json; charset=utf-8
-
-{"error":"request timeout"}
-```
-
-При физическом разрыве соединения клиент уже не сможет прочитать ответ,
-но SQL и расчёт получат сигнал отмены.
-
-### Как воспроизвести таймаут
-
-1. Остановите Gateway через Ctrl+C. В том же окне запустите:
+База с миграциями и Redis должны работать. Освободите порт 8080, затем подключите проверочный контейнер к сети проекта.
 
 ```powershell
-$env:REQUEST_TIMEOUT = '50ms'
-go -C gateway run .
+docker compose stop gateway
+docker build --build-context ledger_src=./ledger -t finance-gateway:hw11 ./gateway
+docker run -d --rm --name hw11-gateway --network finance-services_default -p 8080:8080 -e "DATABASE_URL=postgres://postgres:postgres@db:5432/cashapp?sslmode=disable" -e "REDIS_ADDR=redis:6379" finance-gateway:hw11
+curl.exe --fail --retry 10 --retry-all-errors --retry-delay 1 -i http://localhost:8080/ping
+docker stop hw11-gateway
+docker compose up -d --wait gateway
 ```
 
-2. В другом окне из корня проекта подключитесь к локальной учебной БД:
-
-```powershell
-docker compose exec postgres psql -U postgres -d cashapp
-```
-
-Внутри psql выполните и оставьте сеанс открытым:
-
-```sql
-BEGIN;
-LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;
-```
-
-3. В третьем окне запросите период, которого ещё нет в кэше:
-
-```powershell
-curl.exe -i 'http://127.0.0.1:8080/api/reports/summary?from=2098-02-01&to=2098-02-02'
-```
-
-Ожидается 504 и `{"error":"request timeout"}`. В логе Gateway:
-`report: heartbeat stopped; ctx.Done: context deadline exceeded`.
-
-При 50 мс запрос завершится раньше первого тика. Чтобы увидеть сообщения
-`report: calculating`, повторите проверку с таймаутом `1s`.
-
-4. В окне psql освободите таблицу:
-
-```sql
-ROLLBACK;
-```
-
-Затем выйдите из psql командой `\q`.
-
-5. Остановите Gateway и верните стандартный таймаут:
-
-```powershell
-Remove-Item Env:REQUEST_TIMEOUT -ErrorAction SilentlyContinue
-go -C gateway run .
-```
-
-## Тестирование
-
-Из корня проекта:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check.ps1
-```
-
-В окне с заданными DATABASE_URL и REDIS_ADDR:
+### 6. Запустить тесты и остановить стенд
 
 ```powershell
 $env:TEST_DATABASE_URL = $env:DATABASE_URL
+$env:REDIS_ADDR = '127.0.0.1:6379'
 $env:TEST_REDIS_DB = '15'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check.ps1 -Integration
+docker compose down
 ```
 
-Отдельно тесты нового задания:
+Скрипт запускает модульные тесты, `go vet`, сборку обоих модулей и интеграционные тесты Ledger. Для следующего запуска используется тот же том `postgres_data`.
+
+## Контракты API
+
+`GET /ping` возвращает текст. Ответы `/api` и ошибки передаются в JSON. Ошибка имеет поле `error`.
+
+Отчёт принимает две даты в формате `YYYY-MM-DD`, обе включаются в период. Неверный интервал даёт 400. Ответ содержит `from`, `to`, `total` и `items` с полями `category` и `amount`. Для пустого периода `total=0` и `items=[]`. При промахе кэша Ledger параллельно суммирует расходы по категориям и пишет в лог `report: calculating` каждые 400 мс до завершения расчёта.
+
+Пакетный импорт принимает JSON-массив. Для каждой транзакции нужны `category`, положительный `amount` и `date`. Поле `description` необязательно. Параметр `workers` принимает значения от 1 до 32, по умолчанию 4. Значение вне диапазона даёт 400. При частичном успехе ответ имеет статус 200, например `{"accepted":1,"rejected":1,"errors":[{"index":1,"error":"budget exceeded"}]}`. Индекс начинается с нуля. Пустой массив даёт 200 с нулевыми счётчиками. Порядок вставки может отличаться от порядка входного массива.
+
+## Проверка таймаута
+
+В Compose таймаут Gateway задаёт переменная `REQUEST_TIMEOUT` (по умолчанию 2s). Внутренний предел Ledger — 5s. Чтобы воспроизвести 504, при работающем стенде выполните:
 
 ```powershell
-go -C ledger test -count=1 -v -run TestReportWorkerLifetime ./internal/service
-go -C gateway test -count=1 -v -run TestTimeout ./internal/api
+$env:REQUEST_TIMEOUT = '50ms'
+docker compose up -d --wait gateway
+docker compose exec db psql -U postgres -d cashapp
 ```
-## Пакетный импорт транзакций
 
-`POST /api/transactions/bulk` принимает JSON-массив транзакций. Каждый объект имеет тот же формат, что и в одиночном `POST /api/transactions`:
-
-| Поле | Формат |
-| --- | --- |
-| `amount` | Положительное целое число, сумма в копейках |
-| `category` | Непустая строка, категория расхода |
-| `description` | Строка, необязательное описание |
-| `date` | Дата в формате `YYYY-MM-DD` |
-
-Параметр `workers` задаёт число воркеров: от 1 до 32, по умолчанию 4. Например, `?workers=2` обрабатывает пакет с двумя воркерами. Порядок сохранения записей не гарантируется.
-
-### Пример 1. Импорт двух транзакций
-
-PowerShell при работающем Gateway:
+В psql выполните `BEGIN;` и `LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;`. Оставьте соединение открытым и из второго окна запросите период, которого ещё нет в кэше:
 
 ```powershell
-$category = 'bulk-demo-' + [guid]::NewGuid().ToString('N')
-$items = @(
-    @{ amount = 450; category = $category; description = 'Lunch'; date = '2026-11-21' }
-    @{ amount = 0; category = $category; description = 'Invalid'; date = '2026-11-21' }
-)
-ConvertTo-Json -InputObject $items -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' 'http://127.0.0.1:8080/api/transactions/bulk?workers=2'
+curl.exe -i 'http://localhost:8080/api/reports/summary?from=2098-02-01&to=2098-02-02'
 ```
 
-Ожидаемый ответ — `200 OK`. Первая транзакция сохранена, вторая отклонена:
-
-```json
-{
-  "accepted": 1,
-  "rejected": 1,
-  "errors": [
-    {"index": 1, "error": "сумма транзакции должна быть положительной"}
-  ]
-}
-```
-
-`accepted` — число сохранённых записей, `rejected` — число отказов. `index` — позиция в исходном массиве, начиная с нуля. Если запись превышает бюджет, в её поле `error` возвращается `budget exceeded`. Даже если часть записей отклонена, завершённый импорт возвращает `200`.
-
-### Пример 2. Неверное число воркеров
+Ожидается 504 и `{"error":"request timeout"}`. Вернитесь в psql, выполните `ROLLBACK;` и выйдите через `\q`. Чтобы восстановить стандартный таймаут, в первом окне PowerShell выполните:
 
 ```powershell
-'[]' | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' 'http://127.0.0.1:8080/api/transactions/bulk?workers=0'
+Remove-Item Env:REQUEST_TIMEOUT -ErrorAction SilentlyContinue
+docker compose up -d --wait gateway
 ```
-
-Ожидаемый ответ — `400 Bad Request` и `{"error":"workers должен быть от 1 до 32"}`.
-
-При корректном `workers` пустой массив возвращает `200` и `{"accepted":0,"rejected":0,"errors":[]}`. При таймауте API возвращает `504` и `{"error":"request timeout"}`. Уже сохранённые транзакции остаются в БД.
