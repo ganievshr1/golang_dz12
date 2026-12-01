@@ -1,30 +1,24 @@
 # Gateway
 
-Gateway слушает порт 8080. При запуске он вызывает `ledger.New(ctx)`, передаёт `ledger.Service` обработчикам и закрывает подключения при остановке. Валидацию, проверку бюджета и работу с PostgreSQL и Redis выполняет Ledger.
+Gateway принимает HTTP-запросы, преобразует JSON в Protocol Buffers и
+вызывает Ledger по адресу LEDGER_ADDR. Один клиент обслуживает все запросы.
+Контекст каждого запроса передаёт в Ledger срок выполнения из REQUEST_TIMEOUT.
 
-| Маршрут | Успешный ответ |
-| --- | --- |
-| GET /ping | 200, текст `pong` |
-| POST /api/budgets | 201, сохранённый бюджет |
-| GET /api/budgets | 200, список бюджетов |
-| POST /api/transactions | 201, транзакция с ID |
-| GET /api/transactions | 200, список транзакций |
-| POST /api/transactions/bulk?workers=2 | 200, счётчики и ошибки по элементам |
-| GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD | 200, отчёт за период |
+| Маршрут | Результат |
+|---|---|
+| GET /ping | 200 и текст pong |
+| GET /ready | 200 при доступном gRPC-сервере Ledger, иначе 503 |
+| POST /api/budgets | 201 и бюджет |
+| GET /api/budgets | 200 и массив бюджетов |
+| POST /api/transactions | 201 и транзакция с ID |
+| GET /api/transactions | 200 и массив транзакций |
+| POST /api/transactions/bulk | 200, счётчики accepted, rejected и массив errors |
+| GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD | 200 и отчёт за период |
 
-Ответы `/api` и ошибки передаются в JSON. При ошибке валидации возвращается 400, при превышении бюджета — 409, при таймауте — 504, при внутренней ошибке — 500. Текст ошибки находится в поле `error`.
+При локальном запуске сначала запустите Ledger. Затем выполните из корня проекта:
 
-Сборка образов, миграции Goose, запуск Compose и примеры запросов приведены в [корневом README](../README.md).
-
-Для запуска Gateway напрямую из PowerShell оставьте PostgreSQL и Redis запущенными. После применения миграций выполните из корня проекта:
-
-```powershell
-docker compose stop gateway
-$env:DATABASE_URL = 'postgres://postgres:postgres@127.0.0.1:15432/cashapp?sslmode=disable'
-$env:REDIS_ADDR = '127.0.0.1:6379'
-go -C gateway test -count=1 -cover ./...
-go -C gateway vet ./...
-go -C gateway run .
+```bash
+LEDGER_ADDR=localhost:50051 go -C gateway run .
 ```
 
-Отчёты кэшируются на 30 секунд. В журнале Gateway видны сообщения `report cache miss` и `report cache hit`.
+Сборка, запуск через Compose и проверочные запросы приведены в [корневом README](../README.md).

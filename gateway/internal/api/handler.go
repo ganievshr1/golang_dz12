@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,23 +8,26 @@ import (
 	"log"
 	"net/http"
 
-	"example.com/finance-services/ledger"
+	pb "example.com/finance-services/gateway/ledger/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const jsonContentType = "application/json; charset=utf-8"
 const maxBodyBytes = 1 << 20
 
 type handler struct {
-	service ledger.Service
-	logger  *log.Logger
+	client pb.LedgerServiceClient
+	logger *log.Logger
 }
 
-func NewHandler(s ledger.Service, logger *log.Logger) http.Handler {
+func NewHandler(client pb.LedgerServiceClient, logger *log.Logger) http.Handler {
 	if logger == nil {
 		logger = log.Default()
 	}
 
-	h := &handler{service: s, logger: logger}
+	h := &handler{client: client, logger: logger}
 	return Logging(logger)(Timeout(configuredTimeout(logger))(h))
 }
 
@@ -64,27 +66,41 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		q := r.URL.Query()
-		from, to := q.Get("from"), q.Get("to")
-
-		if err := ledger.ValidatePeriod(from, to); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		result, err := h.service.GetReportSummary(r.Context(), from, to)
+		query := r.URL.Query()
+		result, err := h.client.GetReportSummary(
+			r.Context(),
+			&pb.ReportSummaryRequest{
+				From: query.Get("from"),
+				To:   query.Get("to"),
+			},
+		)
 		if err != nil {
 			h.serviceError(w, err)
 			return
 		}
 
-		writeJSON(w, http.StatusOK, result)
+		out := ReportSummary{
+			From:  result.From,
+			To:    result.To,
+			Total: result.Total,
+			Items: make([]ReportItem, 0, len(result.Items)),
+		}
+
+		for _, item := range result.Items {
+			out.Items = append(out.Items, ReportItem{
+				Category: item.Category,
+				Amount:   item.Amount,
+			})
+		}
+
+		writeJSON(w, http.StatusOK, out)
 
 	case "/ping":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, "GET")
 			return
 		}
+
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "pong")
 
@@ -95,60 +111,69 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) createTransaction(w http.ResponseWriter, r *http.Request) {
 	var request CreateTransactionRequest
+
 	if err := readJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	saved, err := h.service.AddTransaction(r.Context(), request.ToDomain())
+	saved, err := h.client.AddTransaction(r.Context(), request.proto())
 	if err != nil {
 		h.serviceError(w, err)
 		return
 	}
+
 	writeJSON(w, http.StatusCreated, transactionResponse(saved))
 }
 
 func (h *handler) listTransactions(w http.ResponseWriter, r *http.Request) {
-	items, err := h.service.ListTransactions(r.Context())
+	result, err := h.client.ListTransactions(r.Context(), &emptypb.Empty{})
 	if err != nil {
 		h.serviceError(w, err)
 		return
 	}
 
-	response := make([]TransactionResponse, 0, len(items))
-	for _, tx := range items {
-		response = append(response, transactionResponse(tx))
+	out := make([]TransactionResponse, 0, len(result.Items))
+	for _, tx := range result.Items {
+		out = append(out, transactionResponse(tx))
 	}
-	writeJSON(w, http.StatusOK, response)
+
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *handler) createBudget(w http.ResponseWriter, r *http.Request) {
 	var request CreateBudgetRequest
+
 	if err := readJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	b := request.ToDomain()
-	if err := h.service.SetBudget(r.Context(), b); err != nil {
-		h.serviceError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, budgetResponse(b))
-}
-
-func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
-	items, err := h.service.ListBudgets(r.Context())
+	saved, err := h.client.SetBudget(r.Context(), &pb.CreateBudgetRequest{
+		Category: request.Category,
+		Limit:    request.Limit,
+	})
 	if err != nil {
 		h.serviceError(w, err)
 		return
 	}
 
-	response := make([]BudgetResponse, 0, len(items))
-	for _, b := range items {
-		response = append(response, budgetResponse(b))
+	writeJSON(w, http.StatusCreated, budgetResponse(saved))
+}
+
+func (h *handler) listBudgets(w http.ResponseWriter, r *http.Request) {
+	result, err := h.client.ListBudgets(r.Context(), &emptypb.Empty{})
+	if err != nil {
+		h.serviceError(w, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, response)
+
+	out := make([]BudgetResponse, 0, len(result.Items))
+	for _, b := range result.Items {
+		out = append(out, budgetResponse(b))
+	}
+
+	writeJSON(w, http.StatusOK, out)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, destination any) error {
@@ -171,17 +196,18 @@ func readJSON(w http.ResponseWriter, r *http.Request, destination any) error {
 }
 
 func (h *handler) serviceError(w http.ResponseWriter, err error) {
-	var invalid *ledger.ValidationError
+	st := status.Convert(err)
 
-	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		writeError(w, http.StatusGatewayTimeout, timeoutMessage)
-	case errors.As(err, &invalid):
-		writeError(w, http.StatusBadRequest, invalid.Error())
-	case errors.Is(err, ledger.ErrInvalidPeriod):
-		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, ledger.ErrBudgetExceeded):
+	switch st.Code() {
+	case codes.InvalidArgument:
+		writeError(w, http.StatusBadRequest, st.Message())
+
+	case codes.FailedPrecondition, codes.Aborted:
 		writeError(w, http.StatusConflict, "budget exceeded")
+
+	case codes.DeadlineExceeded:
+		writeError(w, http.StatusGatewayTimeout, timeoutMessage)
+
 	default:
 		h.logger.Printf("internal error: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
@@ -193,12 +219,12 @@ func methodNotAllowed(w http.ResponseWriter, allow string) {
 	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+func writeError(w http.ResponseWriter, statusCode int, message string) {
+	writeJSON(w, statusCode, map[string]string{"error": message})
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
+func writeJSON(w http.ResponseWriter, statusCode int, value any) {
 	w.Header().Set("Content-Type", jsonContentType)
-	w.WriteHeader(status)
+	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(value)
 }

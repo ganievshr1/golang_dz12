@@ -8,7 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"example.com/finance-services/ledger"
+	pb "example.com/finance-services/gateway/ledger/v1"
+	"google.golang.org/grpc"
 )
 
 type waitingService struct {
@@ -17,11 +18,11 @@ type waitingService struct {
 }
 
 func (s *waitingService) GetReportSummary(
-	ctx context.Context, from, to string,
-) (ledger.ReportSummary, error) {
+	ctx context.Context, _ *pb.ReportSummaryRequest, _ ...grpc.CallOption,
+) (*pb.ReportSummaryResponse, error) {
 	<-ctx.Done()
 	s.stopped <- ctx.Err()
-	return ledger.ReportSummary{}, ctx.Err()
+	return nil, ctx.Err()
 }
 
 func TestTimeoutReport(t *testing.T) {
@@ -29,11 +30,14 @@ func TestTimeoutReport(t *testing.T) {
 
 	s := &waitingService{stopped: make(chan error, 1)}
 	h := NewHandler(s, nil)
-	w := httptest.NewRecorder()
 
-	h.ServeHTTP(w, httptest.NewRequest(
-		"GET", "/api/reports/summary?from=2026-01-01&to=2026-01-31", nil,
-	))
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(
+		"GET",
+		"/api/reports/summary?from=2026-01-01&to=2026-01-31",
+		nil,
+	)
+	h.ServeHTTP(w, r)
 
 	var body map[string]string
 	if w.Code != 504 ||
@@ -66,11 +70,11 @@ func TestTimeoutDiscardsPartialResponse(t *testing.T) {
 	})
 
 	w := httptest.NewRecorder()
-	Timeout(time.Second)(next).ServeHTTP(
-		w, httptest.NewRequest("GET", "/ping", nil).WithContext(ctx),
-	)
+	r := httptest.NewRequest("GET", "/ping", nil).WithContext(ctx)
+	Timeout(time.Second)(next).ServeHTTP(w, r)
 
-	if w.Code != 504 || w.Header().Get("X-Partial") != "" ||
+	if w.Code != 504 ||
+		w.Header().Get("X-Partial") != "" ||
 		w.Body.String() != "{\"error\":\"request timeout\"}\n" {
 		t.Fatal(w.Code, w.Header(), w.Body)
 	}

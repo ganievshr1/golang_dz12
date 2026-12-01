@@ -4,15 +4,15 @@ services:
   db:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: cashapp
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-cashapp}
     ports:
-      - "127.0.0.1:15432:5432"
+      - "127.0.0.1:${DB_HOST_PORT:-15432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cashapp"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -20,32 +20,41 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 3s
       retries: 20
 
-  gateway:
-    build:
-      context: ./gateway
-      dockerfile: Dockerfile
-      additional_contexts:
-        ledger_src: ./ledger
-    ports:
-      - "8080:8080"
+  ledger:
+    build: ./ledger
     environment:
-      DATABASE_URL: "postgres://postgres:postgres@db:5432/cashapp?sslmode=disable"
+      DATABASE_URL: "${LEDGER_DATABASE_URL:-postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-cashapp}?sslmode=disable}"
       REDIS_ADDR: "redis:6379"
-      REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-2s}"
+      REDIS_DB: "${REDIS_DB:-0}"
+      LEDGER_PORT: "${LEDGER_PORT:-50051}"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+  gateway:
+    build: ./gateway
+    environment:
+      GATEWAY_PORT: "${GATEWAY_PORT:-8080}"
+      LEDGER_ADDR: "${LEDGER_ADDR:-ledger:${LEDGER_PORT:-50051}}"
+      REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-2s}"
+    ports:
+      - "${GATEWAY_PORT:-8080}:${GATEWAY_PORT:-8080}"
+    depends_on:
+      db:
+        condition: service_healthy
+      ledger:
+        condition: service_started
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/ping"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$$GATEWAY_PORT/ready"]
       interval: 5s
       timeout: 3s
       retries: 12

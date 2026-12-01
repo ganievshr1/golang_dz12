@@ -1,148 +1,150 @@
-# Finance Services
+# Finance Services — ДЗ 12Б
 
-Gateway принимает HTTP-запросы на порту 8080. Встроенный в него Ledger хранит бюджеты и расходы в PostgreSQL и кэширует отчёты в Redis на 30 секунд. В API суммы указываются в целых копейках, в PostgreSQL они хранятся в рублях с двумя знаками после запятой.
+Gateway принимает HTTP/JSON-запросы и вызывает Ledger по gRPC.
+Ledger проверяет бюджеты, записывает расходы в PostgreSQL и кэширует отчёты
+в Redis на 30 секунд. В HTTP и gRPC денежные поля передаются в целых копейках.
 
-## ДЗ 11. Запуск в PowerShell
+## Подготовка
 
-Выполняйте команды из корня проекта. Нужны Docker Desktop в режиме Linux-контейнеров, Docker Buildx, Compose 2.17 или новее, 64-битный Go 1.23 или новее. Goose устанавливается на втором шаге.
+Команды выполняются в Linux или в терминале Ubuntu WSL из корня проекта.
+Нужны Docker Compose v2 с поддержкой `--wait`, GNU Make, 64-битный Go и Goose.
+Для генерации gRPC-кода также нужен protoc.
 
-Если у вас запущен Compose из предыдущего ДЗ, сначала остановите его командой `docker compose down --remove-orphans` из той же папки проекта. Именованный том PostgreSQL сохраняется. В проекте должен остаться один файл Compose — `docker-compose.yml`.
+```bash
+sudo apt update
+sudo apt install -y make protobuf-compiler
 
-### 1. Проверить конфигурацию и запустить базу
+export PATH="$(go env GOPATH)/bin:$PATH"
 
-```powershell
-docker compose config --quiet
-docker compose up -d --wait db
+go install -tags='no_clickhouse no_mssql no_mysql no_sqlite3 no_vertica no_ydb' github.com/pressly/goose/v3/cmd/goose@v3.24.1
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+```
+
+Для установки protoc-gen-go-grpc v1.6.2 нужен Go 1.25 или новее.
+При GOTOOLCHAIN=auto Go может загрузить подходящую версию автоматически.
+В новом терминале каталог `$(go env GOPATH)/bin` также должен входить в PATH.
+
+## Генерация, сборка и тестирование
+
+```bash
+make proto
+go -C ledger mod tidy
+go -C gateway mod tidy
+make build
+make test
+```
+
+Исходный контракт находится в `proto/ledger/v1/ledger.proto`.
+Команда `make proto` генерирует пакеты для обоих модулей.
+Бинарные файлы после `make build` находятся в `bin/`.
+
+## Запуск
+
+```bash
+cp -n .env.example .env
+make migrate-up
+make compose-up
 docker compose ps
+
+curl -i http://localhost:8080/ping
+curl -i http://localhost:8080/ready
+curl -i http://localhost:8080/api/transactions
 ```
 
-Переходите к миграциям, когда у сервиса `db` появится статус `healthy`. Из Windows база доступна по адресу `127.0.0.1:15432`, из контейнеров — по адресу `db:5432`. Имя базы в обоих случаях — `cashapp`.
+`make compose-up` также самостоятельно выполняет `migrate-up`.
+Goose учитывает уже применённые миграции.
 
-### 2. Применить миграции Goose
+## Настройки
 
-```powershell
-$env:DATABASE_URL = 'postgres://postgres:postgres@127.0.0.1:15432/cashapp?sslmode=disable'
-$goose = Join-Path (go env GOPATH) 'bin\goose.exe'
-if (!(Test-Path $goose)) { go install github.com/pressly/goose/v3/cmd/goose@v3.24.1 }
-& $goose -dir ./ledger/migrations postgres $env:DATABASE_URL up
-& $goose -dir ./ledger/migrations postgres $env:DATABASE_URL status
+| Переменная | Стандартное значение и назначение |
+|---|---|
+| GATEWAY_PORT | 8080, HTTP-порт Gateway |
+| LEDGER_PORT | 50051, внутренний gRPC-порт Ledger |
+| LEDGER_ADDR | ledger:50051 в Compose, localhost:50051 при локальном запуске |
+| DATABASE_URL | Строка подключения Goose к PostgreSQL с хоста |
+| LEDGER_DATABASE_URL | Необязательная строка подключения контейнера Ledger к отдельной БД |
+| DB_HOST_PORT | 15432, порт PostgreSQL на хосте |
+| POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB | postgres / postgres / cashapp в учебном примере |
+| REDIS_HOST_PORT | 6379, порт Redis на хосте |
+| REDIS_DB | 0, номер логической базы Redis |
+| REQUEST_TIMEOUT | 2s, время на обработку HTTP-запроса и связанного RPC |
+
+Контейнер Ledger обращается к PostgreSQL по адресу db:5432, к Redis по адресу
+redis:6379. При смене учётных данных или порта на хосте обновите DATABASE_URL
+для Goose. Проверка соединения Gateway с Ledger на старте занимает до 15 секунд.
+Внутренний предел операции Ledger — 5 секунд. HTTP-таймауты чтения и записи —
+по 10 секунд.
+
+## Проверка HTTP
+
+Каждый запуск примера использует отдельную категорию.
+
+```bash
+base=http://localhost:8080
+category="hw12-$(date +%s)"
+day=2026-11-30
+
+post() {
+  curl -sS -i -H 'Content-Type: application/json' --data-binary "$2" "$base$1"
+}
+
+post /api/budgets "{\"category\":\"$category\",\"limit\":50000}"
+curl -sS -i "$base/api/budgets"
+
+post /api/transactions "{\"category\":\"$category\",\"amount\":12500,\"date\":\"$day\"}"
+curl -sS -i "$base/api/transactions"
+
+post /api/transactions "{\"category\":\"$category\",\"amount\":50001,\"date\":\"$day\"}"
+post /api/transactions "{\"category\":\"$category\",\"amount\":0,\"date\":\"$day\"}"
+
+post '/api/transactions/bulk?workers=2' "[{\"category\":\"$category\",\"amount\":1500,\"date\":\"$day\"},{\"category\":\"$category\",\"amount\":50001,\"date\":\"$day\"}]"
+
+curl -sS -i "$base/api/reports/summary?from=$day&to=$day"
 ```
 
-Обе миграции должны иметь статус Applied. Для отката последней миграции используйте `down` вместо `up`. Откат удаляет соответствующую таблицу вместе с записями.
+Создание бюджета и первой транзакции возвращает 201. Превышение лимита
+возвращает 409, нулевая сумма — 400. В пакете принимается один расход,
+второй отклоняется с индексом 1. Сумма расходов новой категории после
+расчёта отчёта — 14000 копеек. При повторном запросе за тот же период
+предыдущий отчёт может оставаться в кэше до 30 секунд.
 
-### 3. Собрать образы и запустить Gateway
+## Диагностика
 
-```powershell
-docker build -t finance-ledger:hw11 ./ledger
-docker compose up -d --build --wait gateway
-docker compose ps
+`/ping` проверяет работу HTTP-процесса. `/ready` вызывает gRPC Health Ledger.
+
+```bash
+docker compose logs ledger gateway
+docker compose stop ledger
+curl -i http://localhost:8080/ping
+curl -i http://localhost:8080/ready
+curl -i http://localhost:8080/api/transactions
+docker compose up -d --wait ledger gateway
 ```
 
-У `db`, `redis` и `gateway` должен появиться статус `healthy`. Ledger собирается отдельно. В Compose Gateway вызывает его как Go-библиотеку. Дополнительный контекст сборки `ledger_src` передаёт исходники для зависимости `replace ... => ../ledger`.
+При остановленном Ledger ожидаются соответственно 200, 503 и 500.
+При истечении времени запроса Gateway возвращает 504.
 
-### 4. Проверить HTTP с компьютера и из контейнера
+Для проверки 504 на учебной базе откройте отдельный терминал:
 
-```powershell
-$base = 'http://localhost:8080'
-curl.exe -i "$base/ping"
-docker compose exec -T gateway wget -qO- http://127.0.0.1:8080/ping
+```bash
+docker compose exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
-Оба запроса должны вернуть `pong`. Для проверки записи используйте новую категорию при каждом запуске.
+В psql выполните:
 
-```powershell
-$cat = 'hw11-' + [guid]::NewGuid().ToString('N')
-$day = '2026-11-26'
-$budget = @{category=$cat; limit=50000} | ConvertTo-Json -Compress
-$tx = @{category=$cat; amount=12500; description='Lunch'; date=$day}
-
-$budget | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/budgets"
-curl.exe -i "$base/api/budgets"
-
-$tx | ConvertTo-Json -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions"
-$tx.amount = 50001
-$tx | ConvertTo-Json -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions"
-
-$batch = @(
-    @{category=$cat; amount=1000; date=$day}
-    @{category=$cat; amount=2500; date=$day}
-)
-ConvertTo-Json -InputObject $batch -Compress | curl.exe -i -H 'Content-Type: application/json' --data-binary '@-' "$base/api/transactions/bulk?workers=2"
-curl.exe -i "$base/api/transactions"
-curl.exe -i "$base/api/reports/summary?from=$day&to=$day"
-curl.exe -i "$base/api/reports/summary?from=$day&to=$day"
-docker compose logs --tail=40 gateway
+```sql
+BEGIN;
+LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;
 ```
 
-| Запрос | Ожидаемый результат |
-| --- | --- |
-| POST бюджета и первой транзакции | 201. У транзакции есть ID |
-| POST транзакции на 50001 | 409, `budget exceeded` |
-| POST пакета | 200, `{"accepted":2,"rejected":0,"errors":[]}` |
-| GET бюджетов и транзакций | 200. У новой категории лимит 50000 и три расхода |
-| GET отчёта | 200. Сумма по новой категории 16000 копеек после расчёта. Уже закэшированный отчёт за тот же период может сохраняться до истечения TTL |
+Пока соединение открыто, выполните в другом терминале
+`curl -i http://localhost:8080/api/transactions`. После получения 504
+выполните `ROLLBACK;` в psql, чтобы освободить таблицу.
 
-Проверить строки в PostgreSQL и повторить чтение после перезапуска Gateway:
+## Управление стендом
 
-```powershell
-docker compose exec -T db psql -U postgres -d cashapp -c "SELECT amount, category FROM expenses WHERE category = '$cat' ORDER BY id;"
-docker compose restart gateway
-docker compose up -d --wait gateway
-curl.exe -i "$base/api/transactions"
-```
-
-### 5. Проверить отдельный docker build / docker run
-
-База с миграциями и Redis должны работать. Освободите порт 8080, затем подключите проверочный контейнер к сети проекта.
-
-```powershell
-docker compose stop gateway
-docker build --build-context ledger_src=./ledger -t finance-gateway:hw11 ./gateway
-docker run -d --rm --name hw11-gateway --network finance-services_default -p 8080:8080 -e "DATABASE_URL=postgres://postgres:postgres@db:5432/cashapp?sslmode=disable" -e "REDIS_ADDR=redis:6379" finance-gateway:hw11
-curl.exe --fail --retry 10 --retry-all-errors --retry-delay 1 -i http://localhost:8080/ping
-docker stop hw11-gateway
-docker compose up -d --wait gateway
-```
-
-### 6. Запустить тесты и остановить стенд
-
-```powershell
-$env:TEST_DATABASE_URL = $env:DATABASE_URL
-$env:REDIS_ADDR = '127.0.0.1:6379'
-$env:TEST_REDIS_DB = '15'
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check.ps1 -Integration
-docker compose down
-```
-
-Скрипт запускает модульные тесты, `go vet`, сборку обоих модулей и интеграционные тесты Ledger. Для следующего запуска используется тот же том `postgres_data`.
-
-## Контракты API
-
-`GET /ping` возвращает текст. Ответы `/api` и ошибки передаются в JSON. Ошибка имеет поле `error`.
-
-Отчёт принимает две даты в формате `YYYY-MM-DD`, обе включаются в период. Неверный интервал даёт 400. Ответ содержит `from`, `to`, `total` и `items` с полями `category` и `amount`. Для пустого периода `total=0` и `items=[]`. При промахе кэша Ledger параллельно суммирует расходы по категориям и пишет в лог `report: calculating` каждые 400 мс до завершения расчёта.
-
-Пакетный импорт принимает JSON-массив. Для каждой транзакции нужны `category`, положительный `amount` и `date`. Поле `description` необязательно. Параметр `workers` принимает значения от 1 до 32, по умолчанию 4. Значение вне диапазона даёт 400. При частичном успехе ответ имеет статус 200, например `{"accepted":1,"rejected":1,"errors":[{"index":1,"error":"budget exceeded"}]}`. Индекс начинается с нуля. Пустой массив даёт 200 с нулевыми счётчиками. Порядок вставки может отличаться от порядка входного массива.
-
-## Проверка таймаута
-
-В Compose таймаут Gateway задаёт переменная `REQUEST_TIMEOUT` (по умолчанию 2s). Внутренний предел Ledger — 5s. Чтобы воспроизвести 504, при работающем стенде выполните:
-
-```powershell
-$env:REQUEST_TIMEOUT = '50ms'
-docker compose up -d --wait gateway
-docker compose exec db psql -U postgres -d cashapp
-```
-
-В psql выполните `BEGIN;` и `LOCK TABLE expenses IN ACCESS EXCLUSIVE MODE;`. Оставьте соединение открытым и из второго окна запросите период, которого ещё нет в кэше:
-
-```powershell
-curl.exe -i 'http://localhost:8080/api/reports/summary?from=2098-02-01&to=2098-02-02'
-```
-
-Ожидается 504 и `{"error":"request timeout"}`. Вернитесь в psql, выполните `ROLLBACK;` и выйдите через `\q`. Чтобы восстановить стандартный таймаут, в первом окне PowerShell выполните:
-
-```powershell
-Remove-Item Env:REQUEST_TIMEOUT -ErrorAction SilentlyContinue
-docker compose up -d --wait gateway
-```
+- `make logs` — журналы gateway, ledger и db.
+- `make compose-down` — остановка с сохранением тома PostgreSQL.
+- `make migrate-down` — откат одной миграции. Откат миграции таблицы удаляет её данные.
+- `make migrate-up MANAGE_DB=0` — миграция отдельно запущенной базы по DATABASE_URL.

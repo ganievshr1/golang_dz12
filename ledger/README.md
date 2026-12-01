@@ -1,60 +1,48 @@
 # Ledger
 
-Ledger хранит бюджеты и транзакции в PostgreSQL.
-Отчёты кэшируются в Redis на 30 секунд.
-Суммы в интерфейсе сервиса указаны в целых копейках.
+Ledger — gRPC-сервис учёта бюджетов и расходов. Сервер слушает
+0.0.0.0:50051. Порт задаёт LEDGER_PORT.
 
-## Слои
+При старте Ledger открывает подключения к PostgreSQL и Redis. Входящие
+RPC вызывают существующий слой бизнес-логики. Суммы в API — целые копейки.
+Отчёт за период кэшируется в Redis на 30 секунд.
 
-- internal/domain — сущности, Validate, ошибки и контракты;
-- internal/repository/pg — SQL и реализация репозиториев;
-- internal/service — бизнес-правила;
-- internal/cache — реализация кэша Redis;
-- internal/app — конфигурация и сборка зависимостей;
-- ledger.go — публичный интерфейс и фабрика.
+## Основные каталоги
 
-ledger.New(ctx) возвращает Service, closeFn и error.
-После успешного вызова используйте defer closeFn().
-Все методы сервиса принимают context.Context.
+- `cmd/ledger` — запуск и остановка сервера.
+- `internal/grpcserver` — реализация методов LedgerService.
+- `ledger/v1` — сгенерированный пакет Protocol Buffers.
+- `internal/domain` — доменные модели, проверка данных и ошибки.
+- `internal/service` — правило бюджета, конкурентный отчёт и пакетный импорт.
+- `internal/repository/pg` — запросы PostgreSQL.
+- `internal/cache` — кэш отчётов.
+- `migrations` — миграции Goose.
 
-Глобальных подключений нет.
-Фабрика не запускает миграции.
+## Локальный запуск из корня проекта
 
-## Подготовка и запуск
+Запустите PostgreSQL и Redis, примените миграции и запустите Ledger.
+В примере используются стандартные адреса из .env.example.
 
-Команды PostgreSQL, Redis, Goose и cURL:
-[корневой README](../README.md).
-
-После запуска контейнеров и применения миграций,
-из корня проекта:
-
-```powershell
-$env:DATABASE_URL = 'postgres://postgres:postgres@127.0.0.1:15432/cashapp?sslmode=disable'
-$env:REDIS_ADDR = '127.0.0.1:6379'
-$env:REDIS_DB = '0'
-$env:REDIS_PASSWORD = ''
-
-Push-Location ledger
-go test -count=1 -cover ./...
-go vet ./...
-go run ./cmd/ledger
-Pop-Location
+```bash
+docker compose up -d --wait db redis
+make migrate-up
+DATABASE_URL='postgres://postgres:postgres@127.0.0.1:15432/cashapp?sslmode=disable' \
+REDIS_ADDR='127.0.0.1:6379' \
+go -C ledger run ./cmd/ledger
 ```
 
-cmd/ledger проверяет подключение и ожидает Ctrl+C.
-HTTP обслуживает Gateway, создающий собственный экземпляр сервиса.
+## Проверки
 
-## Интеграционные тесты
-
-Из корня проекта при работающих PostgreSQL и Redis:
-
-```powershell
-$env:TEST_DATABASE_URL = $env:DATABASE_URL
-$env:TEST_REDIS_DB = '15'
-
-powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/check.ps1 -Integration
+```bash
+go -C ledger test ./...
+go -C ledger vet ./...
 ```
 
-Тест создаёт и удаляет отдельную схему PostgreSQL.
-Рабочие таблицы приложения не очищаются.
-Redis DB 15 должна использоваться для тестов.
+Для интеграционных тестов нужны работающие PostgreSQL и Redis.
+Выделите Redis DB 15 для тестов.
+
+```bash
+TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:15432/cashapp?sslmode=disable' \
+REDIS_ADDR='127.0.0.1:6379' TEST_REDIS_DB=15 \
+go -C ledger test -count=1 -tags=integration -v .
+```

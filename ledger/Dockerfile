@@ -11,7 +11,11 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM alpine:3.23 AS runner
 WORKDIR /app
+
 COPY --from=builder /out/ledger ./ledger
+
 USER nobody
+EXPOSE 50051
 STOPSIGNAL SIGINT
+
 CMD ["./ledger"]

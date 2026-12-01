@@ -5,129 +5,104 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"example.com/finance-services/ledger"
+	pb "example.com/finance-services/gateway/ledger/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// Заглушка интерфейса сервиса.
-// Реальная бизнес-логика тестируется в Ledger.
 type fakeService struct {
+	pb.LedgerServiceClient
 	err          error
-	saved        ledger.Transaction
-	budget       ledger.Budget
-	transactions []ledger.Transaction
-	budgets      []ledger.Budget
+	saved        *pb.Transaction
+	budget       *pb.Budget
+	transactions []*pb.Transaction
+	budgets      []*pb.Budget
 	writes       int
 }
 
-var _ ledger.Service = (*fakeService)(nil)
-
 func (s *fakeService) AddTransaction(
-	_ context.Context,
-	tx ledger.Transaction,
-) (ledger.Transaction, error) {
-	if err := tx.Validate(); err != nil {
-		return ledger.Transaction{}, &ledger.ValidationError{Err: err}
-	}
-
+	_ context.Context, tx *pb.CreateTransactionRequest, _ ...grpc.CallOption,
+) (*pb.Transaction, error) {
 	if s.err != nil {
-		return ledger.Transaction{}, s.err
+		return nil, s.err
 	}
 
 	s.writes++
-	tx.ID = 42
-	s.saved = tx
-	return tx, nil
+	s.saved = &pb.Transaction{
+		Id:          42,
+		Amount:      tx.Amount,
+		Category:    tx.Category,
+		Description: tx.Description,
+		Date:        tx.Date,
+	}
+	return s.saved, nil
 }
 
 func (s *fakeService) SetBudget(
-	_ context.Context,
-	b ledger.Budget,
-) error {
-	if err := b.Validate(); err != nil {
-		return &ledger.ValidationError{Err: err}
-	}
-
+	_ context.Context, b *pb.CreateBudgetRequest, _ ...grpc.CallOption,
+) (*pb.Budget, error) {
 	if s.err != nil {
-		return s.err
+		return nil, s.err
 	}
 
 	s.writes++
-	s.budget = b
-	return nil
+	s.budget = &pb.Budget{Category: b.Category, Limit: b.Limit}
+	return s.budget, nil
 }
 
 func (s *fakeService) ListTransactions(
-	context.Context,
-) ([]ledger.Transaction, error) {
-	return s.transactions, s.err
+	context.Context, *emptypb.Empty, ...grpc.CallOption,
+) (*pb.ListTransactionsResponse, error) {
+	return &pb.ListTransactionsResponse{Items: s.transactions}, s.err
 }
 
 func (s *fakeService) ListBudgets(
-	context.Context,
-) ([]ledger.Budget, error) {
-	return s.budgets, s.err
-}
-
-func (s *fakeService) LoadBudgets(context.Context, io.Reader) error {
-	return s.err
+	context.Context, *emptypb.Empty, ...grpc.CallOption,
+) (*pb.ListBudgetsResponse, error) {
+	return &pb.ListBudgetsResponse{Items: s.budgets}, s.err
 }
 
 func (s *fakeService) GetReportSummary(
-	context.Context,
-	string,
-	string,
-) (ledger.ReportSummary, error) {
-	return ledger.ReportSummary{
-		From:  "2026-10-01",
-		To:    "2026-10-31",
+	_ context.Context, req *pb.ReportSummaryRequest, _ ...grpc.CallOption,
+) (*pb.ReportSummaryResponse, error) {
+	return &pb.ReportSummaryResponse{
+		From:  req.From,
+		To:    req.To,
 		Total: 450,
-		Items: []ledger.ReportItem{
-			{Category: "еда", Amount: 450},
-		},
+		Items: []*pb.ReportItem{{Category: "еда", Amount: 450}},
 	}, s.err
 }
 
 func request(
-	t *testing.T,
-	h http.Handler,
-	method, path, body string,
-	status int,
+	t *testing.T, h http.Handler, method, path, body string, wantStatus int,
 ) *httptest.ResponseRecorder {
 	t.Helper()
 
 	w := httptest.NewRecorder()
-	h.ServeHTTP(
-		w,
-		httptest.NewRequest(method, path, strings.NewReader(body)),
-	)
+	h.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
 
-	if w.Code != status {
-		t.Fatalf(
-			"%s %s: status=%d body=%s",
-			method, path, w.Code, w.Body,
-		)
+	if w.Code != wantStatus {
+		t.Fatalf("%s %s: status=%d want=%d body=%s",
+			method, path, w.Code, wantStatus, w.Body)
 	}
 
-	if w.Header().Get("Content-Type") != jsonContentType ||
-		!json.Valid(w.Body.Bytes()) {
-		t.Fatal("invalid JSON/header")
+	if w.Header().Get("Content-Type") != jsonContentType || !json.Valid(w.Body.Bytes()) {
+		t.Fatalf("invalid JSON/header: %s", w.Body)
 	}
 
-	if status >= 400 {
+	if wantStatus >= 400 {
 		var result map[string]string
-
-		if json.Unmarshal(w.Body.Bytes(), &result) != nil ||
-			len(result) != 1 ||
-			result["error"] == "" {
-			t.Fatal("invalid error", w.Body)
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil ||
+			len(result) != 1 || result["error"] == "" {
+			t.Fatalf("invalid error response: %s", w.Body)
 		}
 	}
 
@@ -139,83 +114,57 @@ func TestHTTPContracts(t *testing.T) {
 	var logs bytes.Buffer
 	h := NewHandler(s, log.New(&logs, "", 0))
 
-	for _, path := range []string{
-		"/api/transactions",
-		"/api/budgets",
-	} {
+	for _, path := range []string{"/api/transactions", "/api/budgets"} {
 		w := request(t, h, "GET", path, "", 200)
-
 		if strings.TrimSpace(w.Body.String()) != "[]" {
-			t.Fatal("want []")
+			t.Fatalf("%s: want [], got %s", path, w.Body)
 		}
 	}
 
-	w := request(
-		t, h, "POST", "/api/transactions",
-		`{"amount":450,"category":"еда","description":"ланч","date":"2026-10-30"}`,
-		201,
-	)
+	w := request(t, h, "POST", "/api/transactions",
+		`{"amount":450,"category":"еда","description":"ланч","date":"2026-10-30"}`, 201)
 
 	var saved TransactionResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-
 	want := TransactionResponse{
-		ID:          42,
-		Amount:      450,
-		Category:    "еда",
-		Description: "ланч",
-		Date:        "2026-10-30",
+		ID: 42, Amount: 450, Category: "еда", Description: "ланч", Date: "2026-10-30",
 	}
-
 	if saved != want {
-		t.Fatal(saved)
+		t.Fatalf("got %+v, want %+v", saved, want)
 	}
 
-	w = request(
-		t, h, "POST", "/api/budgets",
-		`{"category":"еда","limit":1000}`,
-		201,
-	)
-
+	w = request(t, h, "POST", "/api/budgets", `{"category":"еда","limit":1000}`, 201)
 	var budget BudgetResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &budget); err != nil ||
-		budget.Category != "еда" ||
-		budget.Limit != 1000 {
+		budget.Category != "еда" || budget.Limit != 1000 {
 		t.Fatal(budget, err)
 	}
 
-	s.transactions = []ledger.Transaction{s.saved}
-	s.budgets = []ledger.Budget{s.budget}
+	s.transactions = []*pb.Transaction{s.saved}
+	s.budgets = []*pb.Budget{s.budget}
 
 	w = request(t, h, "GET", "/api/transactions", "", 200)
-
 	var txs []TransactionResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &txs); err != nil ||
-		len(txs) != 1 ||
-		txs[0] != saved {
-		t.Fatal("transactions list", err)
+		len(txs) != 1 || txs[0] != saved {
+		t.Fatal("transactions list", err, txs)
 	}
 
 	w = request(t, h, "GET", "/api/budgets", "", 200)
-
 	var budgets []BudgetResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &budgets); err != nil ||
-		len(budgets) != 1 ||
-		budgets[0] != budget {
-		t.Fatal("budgets list", err)
+		len(budgets) != 1 || budgets[0] != budget {
+		t.Fatal("budgets list", err, budgets)
 	}
 
-	w = request(
-		t, h, "GET",
-		"/api/reports/summary?from=2026-10-01&to=2026-10-31",
-		"", 200,
-	)
-
-	var report ledger.ReportSummary
+	w = request(t, h, "GET",
+		"/api/reports/summary?from=2026-10-01&to=2026-10-31", "", 200)
+	var report ReportSummary
 	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil ||
-		report.Total != 450 {
+		report.Total != 450 || report.From != "2026-10-01" ||
+		report.To != "2026-10-31" || len(report.Items) != 1 {
 		t.Fatal(report, err)
 	}
 
@@ -223,35 +172,22 @@ func TestHTTPContracts(t *testing.T) {
 	request(t, h, "DELETE", "/api/budgets", "", 405)
 	request(t, h, "POST", "/api/reports/summary", "", 405)
 
-	for _, fragment := range []string{
-		"method=GET",
-		"method=POST",
-		`path="/api/transactions"`,
-		"duration=",
+	for _, part := range []string{
+		"method=GET", "method=POST", `path="/api/transactions"`, "duration=",
 	} {
-		if !strings.Contains(logs.String(), fragment) {
-			t.Fatal("missing log", fragment)
+		if !strings.Contains(logs.String(), part) {
+			t.Fatal("missing log", part)
 		}
 	}
 }
 
 func TestInvalidHTTP(t *testing.T) {
-	s := &fakeService{}
+	s := &fakeService{err: status.Error(codes.InvalidArgument, "invalid request")}
 	h := NewHandler(s, nil)
 
-	for _, path := range []string{
-		"/api/transactions",
-		"/api/budgets",
-	} {
+	for _, path := range []string{"/api/transactions", "/api/budgets"} {
 		for _, body := range []string{
-			"",
-			"null",
-			"[]",
-			"{",
-			"{}",
-			`{"unknown":1}`,
-			"{} {}",
-			"{} broken",
+			"", "null", "[]", "{", "{}", `{"unknown":1}`, "{} {}", "{} broken",
 			strings.Repeat(" ", maxBodyBytes+1),
 		} {
 			request(t, h, "POST", path, body, 400)
@@ -287,7 +223,9 @@ func TestHTTPErrors(t *testing.T) {
 	h := NewHandler(s, log.New(&logs, "", 0))
 
 	tests := []struct {
-		method, path, body string
+		method string
+		path   string
+		body   string
 	}{
 		{"GET", "/api/transactions", ""},
 		{"GET", "/api/budgets", ""},
@@ -298,10 +236,8 @@ func TestHTTPErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		w := request(t, h, tc.method, tc.path, tc.body, 500)
-
-		if strings.TrimSpace(w.Body.String()) !=
-			`{"error":"internal server error"}` {
-			t.Fatal("private error exposed")
+		if strings.TrimSpace(w.Body.String()) != `{"error":"internal server error"}` {
+			t.Fatal("private error exposed", w.Body)
 		}
 	}
 
@@ -309,34 +245,28 @@ func TestHTTPErrors(t *testing.T) {
 		t.Fatal("error not logged")
 	}
 
-	s.err = fmt.Errorf("wrapped: %w", ledger.ErrBudgetExceeded)
-
-	w := request(
-		t, h, "POST", "/api/transactions",
-		`{"amount":1,"category":"еда","date":"2026-10-30"}`,
-		409,
-	)
-
-	if strings.TrimSpace(w.Body.String()) !=
-		`{"error":"budget exceeded"}` {
+	s.err = status.Error(codes.FailedPrecondition, "budget exceeded")
+	w := request(t, h, "POST", "/api/transactions",
+		`{"amount":1,"category":"еда","date":"2026-10-30"}`, 409)
+	if strings.TrimSpace(w.Body.String()) != `{"error":"budget exceeded"}` {
 		t.Fatal(w.Body)
 	}
 
-	s.err = ledger.ErrInvalidPeriod
+	s.err = status.Error(codes.InvalidArgument, "invalid period")
+	request(t, h, "GET", "/api/reports/summary?from=bad&to=bad", "", 400)
 
-	request(
-		t, h, "GET",
-		"/api/reports/summary?from=bad&to=bad",
-		"", 400,
-	)
+	s.err = status.Error(codes.InvalidArgument, "service validation")
+	request(t, h, "POST", "/api/budgets", `{"category":"еда","limit":100}`, 400)
+}
 
-	s.err = &ledger.ValidationError{
-		Err: errors.New("service validation"),
+func TestBadJSONStopsBeforeRPC(t *testing.T) {
+	h := NewHandler(nil, nil)
+
+	for _, path := range []string{"/api/budgets", "/api/transactions"} {
+		for _, body := range []string{
+			"{", `{"unknown":1}`, "{} {}", strings.Repeat(" ", maxBodyBytes+1),
+		} {
+			request(t, h, "POST", path, body, 400)
+		}
 	}
-
-	request(
-		t, h, "POST", "/api/budgets",
-		`{"category":"еда","limit":100}`,
-		400,
-	)
 }

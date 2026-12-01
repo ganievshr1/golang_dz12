@@ -1,0 +1,2 @@
+.env.example text eol=lf
+Makefile text eol=lf
